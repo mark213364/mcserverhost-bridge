@@ -31,6 +31,7 @@ function constantTimeEqual(a: string, b: string): boolean {
 }
 
 function authorized(request: Request, env: Env): boolean {
+  if (!env.BRIDGE_API_TOKEN) return false;
   const header = request.headers.get("authorization") ?? "";
   if (!header.startsWith("Bearer ")) return false;
   return constantTimeEqual(header.slice(7), env.BRIDGE_API_TOKEN);

@@ -54,7 +54,9 @@ export default {
     }
 
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
-    if (url.pathname !== "/v1/sftp/list") return json({ error: "Not found" }, 404);
+    if (url.pathname !== "/v1/sftp/list" && url.pathname !== "/v1/sftp/read") {
+      return json({ error: "Not found" }, 404);
+    }
     if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
     if (!env.SFTP_PASSWORD || !env.BRIDGE_API_TOKEN) {
       return json({ error: "Server secrets are not configured" }, 503);
@@ -67,6 +69,12 @@ export default {
       return json({ error: "Invalid path" }, 400);
     }
 
+    // The first read endpoint is deliberately limited to this small,
+    // non-secret configuration file. Expand the allowlist only when needed.
+    if (url.pathname === "/v1/sftp/read" && path !== "server.properties") {
+      return json({ error: "For now, only server.properties can be read" }, 403);
+    }
+
     try {
       await using sftp = await connectSftp({
         hostname: SFTP_HOST,
@@ -74,17 +82,26 @@ export default {
         username: SFTP_USERNAME,
         password: env.SFTP_PASSWORD
       });
-      const entries = await sftp.list(path);
-      return json({
-        ok: true,
-        path,
-        entries: entries.map((entry) => ({
-          name: entry.filename,
-          size: entry.attrs.size ?? null,
-          permissions: entry.attrs.permissions ?? null,
-          modifiedAt: entry.attrs.mtime ?? null
-        }))
-      });
+
+      if (url.pathname === "/v1/sftp/list") {
+        const entries = await sftp.list(path);
+        return json({
+          ok: true,
+          path,
+          entries: entries.map((entry) => ({
+            name: entry.filename,
+            size: entry.attrs.size ?? null,
+            permissions: entry.attrs.permissions ?? null,
+            modifiedAt: entry.attrs.mtime ?? null
+          }))
+        });
+      }
+
+      const content = await sftp.readText(path);
+      if (content.length > 16_384) {
+        return json({ error: "File is larger than the read limit" }, 413);
+      }
+      return json({ ok: true, path, content });
     } catch (error) {
       // Never include credentials or raw connection details in the response.
       const message = error instanceof Error ? error.message : "SFTP operation failed";
@@ -92,7 +109,7 @@ export default {
         ? "SFTP authentication or permission failed"
         : /timeout/i.test(message)
           ? "SFTP connection timed out"
-          : "SFTP connection or listing failed";
+          : "SFTP connection or file operation failed";
       return json({ error: safeMessage }, 502);
     }
   }

@@ -95,12 +95,12 @@ function createMcpServer(env: Env) {
         const safe = safePath(path);
         const entries = await listDirectory(env, safe);
         return {
-          content: [{ type: "text", text: JSON.stringify({ ok: true, path: safe, entries }, null, 2) }]
+          content: [{ type: "text" as const, text: JSON.stringify({ ok: true, path: safe, entries }, null, 2) }]
         };
       } catch {
         return {
-          isError: true,
-          content: [{ type: "text", text: "Could not list the requested server directory. Check SFTP connectivity and path permissions." }]
+          isError: true as const,
+          content: [{ type: "text" as const, text: "Could not list the requested server directory. Check SFTP connectivity and path permissions." }]
         };
       }
     }
@@ -110,18 +110,18 @@ function createMcpServer(env: Env) {
     "read_server_properties",
     {
       description: "Read the Minecraft server.properties configuration file. This tool cannot read any other file and does not modify the server.",
-      inputSchema: {}
+      inputSchema: z.object({})
     },
-    async () => {
+    async (_args) => {
       try {
         const content = await readServerProperties(env);
         return {
-          content: [{ type: "text", text: content }]
+          content: [{ type: "text" as const, text: content }]
         };
       } catch {
         return {
-          isError: true,
-          content: [{ type: "text", text: "Could not read server.properties. Check SFTP connectivity and file permissions." }]
+          isError: true as const,
+          content: [{ type: "text" as const, text: "Could not read server.properties. Check SFTP connectivity and file permissions." }]
         };
       }
     }
@@ -131,7 +131,7 @@ function createMcpServer(env: Env) {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: any): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
@@ -163,8 +163,6 @@ export default {
       return json({ error: "Invalid path" }, 400);
     }
 
-    // The first read endpoint is deliberately limited to this small,
-    // non-secret configuration file. Expand the allowlist only when needed.
     if (url.pathname === "/v1/sftp/read" && path !== "server.properties") {
       return json({ error: "For now, only server.properties can be read" }, 403);
     }
@@ -178,7 +176,6 @@ export default {
       const content = await readServerProperties(env);
       return json({ ok: true, path, content });
     } catch (error) {
-      // Never include credentials or raw connection details in the response.
       const message = error instanceof Error ? error.message : "SFTP operation failed";
       const safeMessage = /auth|password|permission/i.test(message)
         ? "SFTP authentication or permission failed"

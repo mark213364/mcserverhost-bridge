@@ -1,4 +1,7 @@
 import { connect as connectSftp } from "edgeport/sftp";
+import { McpServer } from "@modelcontextprotocol/server";
+import { createMcpHandler } from "agents/mcp/server";
+import { z } from "zod";
 
 interface Env {
   SFTP_PASSWORD: string;
@@ -45,12 +48,103 @@ function safePath(value: string | null): string {
   return path;
 }
 
+async function listDirectory(env: Env, path: string) {
+  await using sftp = await connectSftp({
+    hostname: SFTP_HOST,
+    port: SFTP_PORT,
+    username: SFTP_USERNAME,
+    password: env.SFTP_PASSWORD
+  });
+  const entries = await sftp.list(path);
+  return entries.map((entry) => ({
+    name: entry.filename,
+    size: entry.attrs.size ?? null,
+    permissions: entry.attrs.permissions ?? null,
+    modifiedAt: entry.attrs.mtime ?? null
+  }));
+}
+
+async function readServerProperties(env: Env) {
+  await using sftp = await connectSftp({
+    hostname: SFTP_HOST,
+    port: SFTP_PORT,
+    username: SFTP_USERNAME,
+    password: env.SFTP_PASSWORD
+  });
+  const content = await sftp.readText("server.properties");
+  if (content.length > 16_384) throw new Error("File is larger than the read limit");
+  return content;
+}
+
+function createMcpServer(env: Env) {
+  const server = new McpServer({
+    name: "mcserverhost-minecraft",
+    version: "1.0.0"
+  });
+
+  server.registerTool(
+    "list_server_files",
+    {
+      description: "List files and folders in the Minecraft server directory over SFTP. Read-only. The path is relative to the SFTP account root; use '.' for the root.",
+      inputSchema: {
+        path: z.string().max(256).default(".").describe("Directory path relative to the SFTP account root; use '.' for the root")
+      }
+    },
+    async ({ path }) => {
+      try {
+        const safe = safePath(path);
+        const entries = await listDirectory(env, safe);
+        return {
+          content: [{ type: "text", text: JSON.stringify({ ok: true, path: safe, entries }, null, 2) }]
+        };
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Could not list the requested server directory. Check SFTP connectivity and path permissions." }]
+        };
+      }
+    }
+  );
+
+  server.registerTool(
+    "read_server_properties",
+    {
+      description: "Read the Minecraft server.properties configuration file. This tool cannot read any other file and does not modify the server.",
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const content = await readServerProperties(env);
+        return {
+          content: [{ type: "text", text: content }]
+        };
+      } catch {
+        return {
+          isError: true,
+          content: [{ type: "text", text: "Could not read server.properties. Check SFTP connectivity and file permissions." }]
+        };
+      }
+    }
+  );
+
+  return server;
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
       return json({ ok: true, service: "mcserverhost-bridge", mode: "read-only" });
+    }
+
+    if (url.pathname === "/mcp") {
+      if (!authorized(request, env)) return json({ error: "Unauthorized" }, 401);
+      if (!env.SFTP_PASSWORD || !env.BRIDGE_API_TOKEN) {
+        return json({ error: "Server secrets are not configured" }, 503);
+      }
+      const handler = createMcpHandler(() => createMcpServer(env));
+      return handler(request, env, ctx);
     }
 
     if (request.method !== "GET") return json({ error: "Method not allowed" }, 405);
@@ -76,31 +170,12 @@ export default {
     }
 
     try {
-      await using sftp = await connectSftp({
-        hostname: SFTP_HOST,
-        port: SFTP_PORT,
-        username: SFTP_USERNAME,
-        password: env.SFTP_PASSWORD
-      });
-
       if (url.pathname === "/v1/sftp/list") {
-        const entries = await sftp.list(path);
-        return json({
-          ok: true,
-          path,
-          entries: entries.map((entry) => ({
-            name: entry.filename,
-            size: entry.attrs.size ?? null,
-            permissions: entry.attrs.permissions ?? null,
-            modifiedAt: entry.attrs.mtime ?? null
-          }))
-        });
+        const entries = await listDirectory(env, path);
+        return json({ ok: true, path, entries });
       }
 
-      const content = await sftp.readText(path);
-      if (content.length > 16_384) {
-        return json({ error: "File is larger than the read limit" }, 413);
-      }
+      const content = await readServerProperties(env);
       return json({ ok: true, path, content });
     } catch (error) {
       // Never include credentials or raw connection details in the response.
